@@ -298,7 +298,22 @@ async def _active_model_version(db: AsyncSession, sport_id) -> str | None:
     )
 
 
-async def _ingest_fixtures_for_league(sport: Sport, league: League) -> None:
+async def _ingest_fixtures_for_league(
+    sport: Sport, league: League, days_back: int | None = None
+) -> None:
+    """One league's fixtures, features and predictions.
+
+    `days_back` OVERRIDES FIXTURE_HISTORY_DAYS FOR A RECOVERY RUN, and exists because the
+    scheduled window cannot repair a gap longer than itself. When API-Basketball's subscription
+    lapsed, seven European leagues went dark for five weeks; the daily run reaches back 7 days,
+    so ~4 weeks of played games would have stayed missing forever -- and with them the Elo and
+    form those teams are rated on. Default None keeps every scheduled caller exactly as it was.
+
+    Widening it is free for basketball and NOT free elsewhere: APIBasketballAdapter.fetch_fixtures
+    pulls the whole season in one request and filters client-side, so the window costs nothing,
+    while API-Football is queried BY DATE RANGE and a wider window is a proportionally bigger
+    bill. Size any other sport's recovery run against the live plan before using this.
+    """
     # NOTE: TDD §6.2 references a sports.data_source_slug column that isn't in the §2.1 schema
     # listing. Using sport.slug directly as the AdapterFactory key until that's reconciled.
     adapter = AdapterFactory.get_stats_adapter(sport.slug, league.slug)
@@ -308,7 +323,7 @@ async def _ingest_fixtures_for_league(sport: Sport, league: League) -> None:
             sport=sport.slug,
             league=league.slug,
             days_ahead=FEATURE_LOOKAHEAD_DAYS,
-            days_back=FIXTURE_HISTORY_DAYS,
+            days_back=FIXTURE_HISTORY_DAYS if days_back is None else days_back,
         )
 
         for payload in fixture_payloads:
