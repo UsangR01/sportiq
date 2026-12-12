@@ -53,6 +53,7 @@ from app.models_ml.markets import (
     over_under_probs,
 )
 from app.odds.models import Odds
+from app.odds.service import current_odds_by_fixture_market
 from app.picks.service import (
     best_available_odds,
     best_totals_odds,
@@ -1156,29 +1157,19 @@ async def _bulk_best_picks(
             empty += ({},)
         return empty
 
-    odds_rows = (
-        (await db.execute(select(Odds).where(Odds.fixture_id.in_(fixture_ids)))).scalars().all()
-    )
+    # Reduced to one current price per bookmaker IN THE DATABASE, not in Python: this page's
+    # fixtures carried 120,817 append-only snapshots on the dev database and loading them all
+    # cost 2.8-4.4s per render. See app/odds/service.py for why composing the SQL reduction
+    # with the Python one below is equivalent to running the Python one alone.
+    #
     # Grouped by the DB's own market value ("h2h"/"double_chance"/"total"/"corners_total") —
     # _all_market_candidates looks up using these same raw values, not the client-facing
     # "goals_total" label (that translation only matters for the `market` query param below).
-    odds_by_fixture_market: dict[tuple, list[dict]] = {}
-    for o in odds_rows:
-        odds_by_fixture_market.setdefault((o.fixture_id, o.market.value), []).append(
-            {
-                "bookmaker": o.bookmaker,
-                "updated_at": o.updated_at,
-                "home_odds": o.home_odds,
-                "draw_odds": o.draw_odds,
-                "away_odds": o.away_odds,
-                "line": o.line,
-                "over_odds": o.over_odds,
-                "under_odds": o.under_odds,
-            }
-        )
+    odds_by_fixture_market = await current_odds_by_fixture_market(db, fixture_ids)
     # Odds are append-only snapshots, so without this the "best" price is a high-water mark
     # over the fixture's whole price history rather than one a user could still take. Measured
     # on 119 real fixtures: 28% overstated, by 5.89% on average. See latest_price_per_bookmaker.
+    # Retained on top of the SQL reduction as the authority on the exact dedup semantics.
     odds_by_fixture_market = {
         key: latest_price_per_bookmaker(rows) for key, rows in odds_by_fixture_market.items()
     }

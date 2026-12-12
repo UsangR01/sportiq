@@ -56,6 +56,8 @@ class PredictionKind(str, enum.Enum):
 
 class Prediction(Base):
     __tablename__ = "predictions"
+    # See migration d7c2f04b91ae: a ForeignKey is not an index in PostgreSQL.
+    __table_args__ = (Index("ix_predictions_fixture_id", "fixture_id"),)
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     fixture_id: Mapped[uuid.UUID] = mapped_column(

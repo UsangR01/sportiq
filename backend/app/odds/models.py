@@ -2,7 +2,7 @@ import enum
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, Enum, Float, ForeignKey, String
+from sqlalchemy import DateTime, Enum, Float, ForeignKey, Index, String
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -26,6 +26,9 @@ class Odds(Base):
     for line movement analysis and model training (TDD §2.1)."""
 
     __tablename__ = "odds"
+    # A ForeignKey does NOT create an index in PostgreSQL -- see migration
+    # d7c2f04b91ae, added after EXPLAIN ANALYZE showed a full 370,513-row scan per lookup.
+    __table_args__ = (Index("ix_odds_fixture_market", "fixture_id", "market"),)
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     fixture_id: Mapped[uuid.UUID] = mapped_column(
