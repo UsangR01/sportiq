@@ -1,6 +1,8 @@
+import asyncio
 import dataclasses
 import json
 import logging
+import time
 import uuid
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -11,7 +13,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from app.core.database import get_db
+from app.core.database import async_session_factory, get_db
 from app.fixtures.corners_availability import (
     corner_selection_is_publishable,
     offers_corners,
@@ -1741,6 +1743,66 @@ async def list_fixtures(
     return filtered
 
 
+# Wall-clock the two PROVIDER-BACKED panels may consume on ONE detail request, together.
+#
+# MEASURED against the live provider rather than guessed. The football H2H panel is one call to
+# /fixtures/headtohead (0.66s) plus one /fixtures/statistics per averaged meeting
+# (5 x 0.52s = 2.58s), and _fetch_match_stats fetches the current fixture's own stats -- about
+# 3.7s when the provider is healthy. 10s is ~2.7x that.
+#
+# WHAT IT BOUNDS IS THE PATHOLOGICAL CASE, which is far worse than the healthy one: those seven
+# calls are SEQUENTIAL and each carries its own 15s httpx timeout, so one struggling provider
+# could hold a user's detail request for up to 105 SECONDS with nothing to show for it. Both
+# panels are cached (7 days for H2H, 30 for match stats), so a miss is uncommon -- but a miss
+# landing on a slow provider is exactly when the screen hung, and a per-call timeout cannot
+# bound a per-request total.
+#
+# Running out of budget costs the PANEL, not the page: the rest of the detail response is built
+# from our own database and is unaffected. Nothing is cached on a timeout either, so the next
+# view retries rather than inheriting a hole.
+PANEL_BUDGET_SECONDS = 10.0
+
+
+async def _panel_within_budget(make_coro, *, default, label: str, fixture_id, deadline: float):
+    """Run one provider-backed panel, giving up rather than holding the whole request.
+
+    ON ITS OWN SESSION, which is the load-bearing part rather than a tidiness choice.
+    `asyncio.wait_for` CANCELS the coroutine it is waiting on, and a cancellation landing inside
+    `db.execute` leaves that AsyncSession unusable -- while get_fixture goes on to call
+    bulk_corners_reference on its own session after these two run. A dedicated session means a
+    timeout can only discard a session nobody else holds.
+
+    Safe because the panel functions read only loaded COLUMNS off `fixture` (external_id,
+    home_team_id, away_team_id, kickoff_utc, league_id, status) and never a relationship, so
+    they do not care which session loaded it. Checked across all nine panel functions rather
+    than assumed -- a lazy relationship access here would raise on a foreign session.
+
+    WARNING, not info: a panel that silently stops appearing looks like a provider having no
+    data for this fixture, which is a normal and common state. Only a log line distinguishes
+    "nothing to show" from "we gave up".
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        logger.warning(
+            "fixture_detail_panel_skipped_no_budget_left",
+            extra={"panel": label, "fixture_id": str(fixture_id)},
+        )
+        return default
+    try:
+        async with async_session_factory() as panel_db:
+            return await asyncio.wait_for(make_coro(panel_db), timeout=remaining)
+    except TimeoutError:
+        logger.warning(
+            "fixture_detail_panel_timed_out",
+            extra={
+                "panel": label,
+                "fixture_id": str(fixture_id),
+                "budget_seconds": round(remaining, 2),
+            },
+        )
+        return default
+
+
 async def _fetch_head_to_head(
     db: AsyncSession, sport_slug: str, fixture: Fixture
 ) -> HeadToHeadResponse | None:
@@ -2370,8 +2432,26 @@ async def get_fixture(fixture_id: uuid.UUID, db: AsyncSession = Depends(get_db))
         )
     ).scalar_one_or_none()
 
-    head_to_head = await _fetch_head_to_head(db, sport_slug, fixture)
-    match_stats = await _fetch_match_stats(db, sport_slug, league_slug, fixture, live_state_row)
+    # ONE budget shared across both panels, not one each: what a user suffers is the total.
+    # The second panel inherits whatever the first left, so a slow H2H cannot be followed by a
+    # full fresh allowance for match stats.
+    panel_deadline = time.monotonic() + PANEL_BUDGET_SECONDS
+    head_to_head = await _panel_within_budget(
+        lambda panel_db: _fetch_head_to_head(panel_db, sport_slug, fixture),
+        default=None,
+        label="head_to_head",
+        fixture_id=fixture.id,
+        deadline=panel_deadline,
+    )
+    match_stats = await _panel_within_budget(
+        lambda panel_db: _fetch_match_stats(
+            panel_db, sport_slug, league_slug, fixture, live_state_row
+        ),
+        default=[],
+        label="match_stats",
+        fixture_id=fixture.id,
+        deadline=panel_deadline,
+    )
 
     return FixtureDetail(
         **_to_summary(
